@@ -1,0 +1,495 @@
+--- a/src/arch/gtk3/petui.c	2025-12-24 18:51:33.000000000 +0000
++++ b/src/arch/gtk3/petui.c	2026-12-22 18:26:25.508972796 +0000
+@@ -61,6 +61,7 @@
+     "PET 8096",
+     "PET 8296",
+     "SuperPET",
++    "CS/A65",
+     NULL
+ };
+ 
+--- a/src/arch/sdl/menu_pethw.c	2025-12-24 18:51:33.000000000 +0000
++++ b/src/arch/sdl/menu_pethw.c	2026-12-22 18:26:26.009011023 +0000
+@@ -329,6 +329,11 @@
+         .callback = custom_PETModel_callback,
+         .data     = (ui_callback_data_t)PETMODEL_SUPERPET
+     },
++    {   .string   = "CS/A65",
++        .type     = MENU_ENTRY_RESOURCE_RADIO,
++        .callback = custom_PETModel_callback,
++        .data     = (ui_callback_data_t)PETMODEL_CSA65
++    },
+     SDL_MENU_LIST_END
+ };
+ 
+--- a/src/pet/pet.c	2025-12-24 18:51:33.000000000 +0000
++++ b/src/pet/pet.c	2026-12-22 18:46:06.617437284 +0000
+@@ -972,6 +972,8 @@
+ */
+     int hwflag = (cols == 80) ? CRTC_HW_DOUBLE_CHARS : 0;
+     int vrevmask;
++    int csa_cols;
++
+     /* Note: see bug #1954.
+      * The real cause for the timing difference is unknown so far.
+      * If found, the condition below will probably change. */
+@@ -985,8 +987,24 @@
+      * Vertical nr of pixels: max(25*10, 256), for 25 text lines of 10 px,
+      * or 256 for the HRE.
+      */
++    csa_cols = petmem_csa65_columns();
++    if (csa_cols) {
++        cols = csa_cols;
++        hwflag = 0;
++        vmask = 0x3fff;
++        /* Keep the CRTC in normal video. A zero reverse mask selects reverse. */
++        vrevmask = -0x4000;
++    }
+     crtc_set_screen_options(cols, 256);
+-    crtc_set_screen_addr(mem_ram + 0x8000);
++    if (petres.model.csa65 && petmem_csa65_mmu_enabled()) {
++        crtc_set_screen_addr(petmem_csa65_screen());
++        crtc_set_chargen_addr(petmem_csa65_chargen(), 512);
++    } else {
++        crtc_set_screen_addr(mem_ram + 0x8000);
++        if (petres.model.csa65) {
++            crtc_set_chargen_addr(mem_chargen_rom, 512);
++        }
++    }
+     crtc_set_hw_options(hwflag,
+                         vmask,
+                         0x2000,         /* vchar: MA13 */
+--- a/src/pet/pet-cmdline-options.c	2025-12-24 18:51:33.000000000 +0000
++++ b/src/pet/pet-cmdline-options.c	2026-12-22 18:26:25.356961174 +0000
+@@ -47,7 +47,7 @@
+       NULL, "Use NTSC sync factor" },
+     { "-model", CALL_FUNCTION, CMDLINE_ATTRIB_NEED_ARGS,
+       pet_set_model, NULL, NULL, NULL,
+-      "<modelnumber>", "Specify PET model to emulate. (2001/3008/3016/3032/3032B/4016/4032/4032B/8032/8096/8296/SuperPET)" },
++      "<modelnumber>", "Specify PET model to emulate. (2001/3008/3016/3032/3032B/4016/4032/4032B/8032/8096/8296/SuperPET/csa65)" },
+     { "-kernal", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+       NULL, NULL, "KernalName", NULL,
+       "<Name>", "Specify name of Kernal ROM image" },
+--- a/src/pet/petmem.c	2025-12-24 18:51:33.000000000 +0000
++++ b/src/pet/petmem.c	2026-12-22 18:45:01.612127849 +0000
+@@ -118,6 +118,24 @@
+ static uint8_t **_mem_read_base_tab_ptr;
+ static int *mem_read_limit_tab_ptr;
+ 
++/* CS/A65 74LS610. Physical map follows Fachat's xcbm csamem.c:
++ *   $00000-$07fff  32K RAM, also visible at $80000-$87fff
++ *   $08000-$08fff  PET video RAM
++ *   $09000-$0ffff  PET ROM
++ *   $10000-$1ffff  64K video-board RAM
++ *   $80000-$fffff  512K RAM
++ * The mapper stays transparent until the first write to $eff0-$efff.
++ * CPU $e800-$efff stays I/O after mapping, matching the CS/A I/O decode. */
++static uint8_t csa_mmu[16];
++static int csa_mmu_on;
++static uint8_t csa_sysport;
++static uint8_t csa_vctrl;
++static uint8_t csa_vram[0x10000];
++static uint8_t csa_ram[0x80000];
++static uint8_t csa_chargen[0x2000];
++static int csa_chargen_ready;
++static int csa_display_cols;
++
+ /* 8x96 mapping register */
+ uint8_t petmem_map_reg = 0;
+ #define FFF0_ENABLED                0x80
+@@ -377,8 +395,194 @@
+     return last_access;
+ }
+ 
++static uint8_t csa_phys_read(uint32_t phys)
++{
++    unsigned page = (phys >> 12) & 0xff;
++    unsigned off = phys & 0x0fff;
++
++    if (page < 0x08) {
++        return mem_ram[(page << 12) | off];
++    }
++    if (page == 0x08) {
++        return mem_ram[0x8000 | off];
++    }
++    if (page < 0x10) {
++        return mem_rom[((page - 0x08) << 12) | off];
++    }
++    if (page < 0x20) {
++        return csa_vram[((page - 0x10) << 12) | off];
++    }
++    if (page >= 0x80) {
++        unsigned ram_page = page - 0x80;
++        if (ram_page < 0x08) {
++            return mem_ram[(ram_page << 12) | off];
++        }
++        return csa_ram[(ram_page << 12) | off];
++    }
++    return 0xff;
++}
++
++static void csa_phys_store(uint32_t phys, uint8_t value)
++{
++    unsigned page = (phys >> 12) & 0xff;
++    unsigned off = phys & 0x0fff;
++
++    if (page < 0x08) {
++        mem_ram[(page << 12) | off] = value;
++    } else if (page == 0x08) {
++        mem_ram[0x8000 | off] = value;
++    } else if (page < 0x10) {
++        /* ROM */
++    } else if (page < 0x20) {
++        csa_vram[((page - 0x10) << 12) | off] = value;
++    } else if (page >= 0x80) {
++        unsigned ram_page = page - 0x80;
++        if (ram_page < 0x08) {
++            mem_ram[(ram_page << 12) | off] = value;
++        } else {
++            csa_ram[(ram_page << 12) | off] = value;
++        }
++    }
++}
++
++static uint32_t csa_translate(uint16_t addr)
++{
++    return ((uint32_t)csa_mmu[addr >> 12] << 12) | (addr & 0x0fff);
++}
++
++static uint8_t csa_io_read(uint16_t addr);
++static void csa_io_store(uint16_t addr, uint8_t value);
++static void store_io_e9_ef(uint16_t addr, uint8_t value);
++
++static uint8_t csa_read(uint16_t addr)
++{
++    if (addr >= 0xe800 && addr <= 0xefff) {
++        last_access = csa_io_read(addr);
++        return last_access;
++    }
++    last_access = csa_phys_read(csa_translate(addr));
++    return last_access;
++}
++
++static void csa_store(uint16_t addr, uint8_t value)
++{
++    last_access = value;
++    if (addr >= 0xe800 && addr <= 0xefff) {
++        csa_io_store(addr, value);
++        return;
++    }
++    csa_phys_store(csa_translate(addr), value);
++}
++
++static void csa_apply_map(void)
++{
++    int i;
++
++    for (i = 0; i < 0x100; i++) {
++        _mem_read_tab[i] = csa_read;
++        _mem_write_tab[i] = csa_store;
++        _mem_read_base_tab[i] = NULL;
++        mem_read_limit_tab[i] = 0;
++    }
++    _mem_read_tab[0x100] = csa_read;
++    _mem_write_tab[0x100] = csa_store;
++    maincpu_resync_limits();
++}
++
++int petmem_csa65_mmu_enabled(void)
++{
++    return petres.model.csa65 && csa_mmu_on;
++}
++
++uint8_t *petmem_csa65_screen(void)
++{
++    /* $e888 bits 0/1 select the 16K CRTC window inside the 64K video RAM. */
++    return csa_vram + ((csa_vctrl & 0x03) << 14);
++}
++
++/* GeckOS writes ASCII into CS/A video RAM. The PET CRTC indexes the
++ * character ROM by screen code, so build an ASCII-ordered copy. */
++static uint8_t csa_ascii_to_screen(uint8_t code)
++{
++    uint8_t rev = code & 0x80;
++    uint8_t c = code & 0x7f;
++    uint8_t screen;
++
++    if (c < 0x20) {
++        screen = c;
++    } else if (c < 0x40) {
++        screen = c;
++    } else if (c < 0x60) {
++        screen = (uint8_t)(c - 0x40);
++    } else {
++        /* a-z and the surrounding ASCII codes share the letter screen codes. */
++        screen = (uint8_t)(c - 0x60);
++    }
++    return (uint8_t)(screen | rev);
++}
++
++uint8_t *petmem_csa65_chargen(void)
++{
++    int set, code, line;
++
++    if (!csa_chargen_ready) {
++        for (set = 0; set < 2; set++) {
++            for (code = 0; code < 256; code++) {
++                uint8_t screen = csa_ascii_to_screen((uint8_t)code);
++                for (line = 0; line < 16; line++) {
++                    csa_chargen[(set << 12) + (code << 4) + line] =
++                        mem_chargen_rom[(set << 12) + (screen << 4) + line];
++                }
++            }
++        }
++        csa_chargen_ready = 1;
++    }
++    return csa_chargen;
++}
++
++int petmem_csa65_columns(void)
++{
++    uint8_t displayed;
++
++    if (!petmem_csa65_mmu_enabled()) {
++        return 0;
++    }
++    /* GeckOS programs CRTC R1 with the real column count: 40 at 1 MHz,
++     * 80 at 2 MHz. The CS/A CRTC does not use the 8032 double-fetch. */
++    displayed = crtc_peek_register(1);
++    if (displayed == 80 || displayed == 40) {
++        csa_display_cols = displayed;
++        return displayed;
++    }
++    csa_display_cols = 40;
++    return 40;
++}
++
++static void csa_mmu_reset(void)
++{
++    int i;
++
++    csa_mmu_on = 0;
++    csa_sysport = 0;
++    csa_vctrl = 0;
++    csa_chargen_ready = 0;
++    csa_display_cols = 0;
++    for (i = 0; i < 16; i++) {
++        csa_mmu[i] = (uint8_t)i;
++    }
++}
++
+ static uint8_t read_io_e9_ef(uint16_t addr)
+ {
++    if (petres.model.csa65 && (addr & 0xfff0) == 0xeff0) {
++        return csa_mmu_on ? csa_mmu[addr & 0x0f] : (uint8_t)(addr & 0x0f);
++    }
++    if (petres.model.csa65 && (addr & 0xfff0) == 0xefe0) {
++        return csa_sysport;
++    }
++    if (petres.model.csa65 && (addr & 0xfff8) == 0xe888) {
++        return csa_vctrl;
++    }
+     switch (addr & 0xff00) {
+         case 0xe900:
+             return petio_e900_read(addr);
+@@ -647,6 +851,7 @@
+ 
+     petmem_map_reg = 0;
+     petmem_ramON = 0;
++    csa_mmu_reset();
+ #if DEBUG_DONGLE
+     printf("reset 6702\n");
+ #endif
+@@ -907,8 +1112,23 @@
+     }
+ 
+     if ((addr & 0x80) && petres.model.crtc) {
+-        crtc_store(addr, value);
+-        crtc_store_hre(addr, value);
++        if (petres.model.csa65 && (addr & 0xf8) == 0x88) {
++            /* $e888-$e88f is the CS/A video control port, not a CRTC mirror. */
++            uint8_t old_bank = csa_vctrl & 0x03;
++            csa_vctrl = value;
++            if (csa_mmu_on && old_bank != (csa_vctrl & 0x03)) {
++                pet_crtc_set_screen();
++            }
++        } else if (petres.model.csa65 && (addr & 0xf8) != 0x80) {
++            /* CS/A CRTC decodes $e880-$e887 only. */
++        } else {
++            crtc_store(addr, value);
++            crtc_store_hre(addr, value);
++            if (petres.model.csa65 && csa_mmu_on
++                && petmem_csa65_columns() != csa_display_cols) {
++                pet_crtc_set_screen();
++            }
++        }
+     }
+ }
+ 
+@@ -922,6 +1142,10 @@
+ {
+     uint8_t v1, v2, v3, v4;
+ 
++    if (petres.model.csa65 && (addr & 0xf8) == 0x88) {
++        return last_access = csa_vctrl;
++    }
++
+     switch (addr & 0xf0) {
+         case 0x10:              /* PIA1 */
+             last_access = pia1_read(addr);
+@@ -963,6 +1187,23 @@
+     return last_access;
+ }
+ 
++static uint8_t csa_io_read(uint16_t addr)
++{
++    if ((addr & 0xff00) == 0xe800) {
++        return read_io_e8(addr);
++    }
++    return read_io_e9_ef(addr);
++}
++
++static void csa_io_store(uint16_t addr, uint8_t value)
++{
++    if ((addr & 0xff00) == 0xe800) {
++        store_io_e8(addr, value);
++        return;
++    }
++    store_io_e9_ef(addr, value);
++}
++
+ static void store_void(uint16_t addr, uint8_t value)
+ {
+     last_access = value;
+@@ -1014,6 +1255,20 @@
+ {
+     last_access = value;
+ 
++    if (petres.model.csa65 && (addr & 0xfff0) == 0xeff0) {
++        csa_mmu[addr & 0x0f] = value;
++        if (!csa_mmu_on) {
++            csa_mmu_on = 1;
++            csa_apply_map();
++            pet_crtc_set_screen();
++        }
++        return;
++    }
++    if (petres.model.csa65 && (addr & 0xfff0) == 0xefe0) {
++        csa_sysport = value;
++        return;
++    }
++
+     switch (addr & 0xff00) {
+         case 0xe900:
+             petio_e900_store(addr, value);
+@@ -1729,6 +1984,10 @@
+     }
+ 
+ 
++    if (petres.model.csa65 && csa_mmu_on) {
++        csa_apply_map();
++    }
++
+     if (petres.model.superpet) {
+         /*
+          * Initialize SuperPET 6809 memory view.
+@@ -1774,6 +2033,9 @@
+     }
+ 
+     superpet_mem_powerup();
++    memset(csa_vram, 0, sizeof(csa_vram));
++    memset(csa_ram, 0, sizeof(csa_ram));
++    csa_mmu_reset();
+ }
+ 
+ /* ------------------------------------------------------------------------- */
+--- a/src/pet/petmem.h	2025-12-24 18:51:33.000000000 +0000
++++ b/src/pet/petmem.h	2026-12-22 18:35:32.165233243 +0000
+@@ -58,6 +58,10 @@
+ void petmem_reset(void);
+ int petmem_superpet_diag(void);
+ void petmem_set_vidmem(void);
++int petmem_csa65_mmu_enabled(void);
++uint8_t *petmem_csa65_screen(void);
++int petmem_csa65_columns(void);
++uint8_t *petmem_csa65_chargen(void);
+ 
+ int petmem_dump(FILE *fp);
+ int petmem_undump(FILE *fp);
+--- a/src/pet/petmodel.c	2025-12-24 18:51:33.000000000 +0000
++++ b/src/pet/petmodel.c	2026-12-22 18:58:25.564772100 +0000
+@@ -308,6 +308,27 @@
+             [3] = SUPERPET_6809_D_NAME,
+             [4] = SUPERPET_6809_E_NAME,
+             [5] = SUPERPET_6809_F_NAME } } },
++    { "csa65",
++      { .ramSize = RAM_32K,
++        .IOSize = IO_2048,
++        .crtc = HAS_CRTC,
++        .video = COLS_80,
++        /* GeckOS CS/A65 is built with PET_KEYB_GRAPHICS. */
++        .kbd_type = KBD_TYPE_GRAPHICS_US,
++        .pet2k = NO_KERNAL_PATCH,
++        .eoiblank = NO_EOI,
++        .screenmirrors2001 = NO_MIRRORS_2001,
++        .palette2001 = false,
++        .superpet = NORMAL_IO,
++        .csa65 = 1,
++        .chargenName = PET_CHARGEN2_NAME,
++        .kernalName = PET_KERNAL4NAME,
++        .editorName = PET_EDITOR4B80NAME,
++        .basicName = PET_BASIC4NAME,
++        .memBname = NULL,
++        .memAname = NULL,
++        .mem9name = NULL,
++        .h6809romName = { NULL } } },
+     { NULL,
+       { 0 }
+     }
+@@ -335,6 +356,7 @@
+ 
+     pi->video = petmem_get_screen_columns();
+     pi->kbd_type = ktype;
++    pi->csa65 = petres.model.csa65;
+     return 0;
+ }
+ 
+@@ -361,6 +383,7 @@
+ static int pet_set_model_info(const petinfo_t *pi)
+ {
+     /* set hardware config */
++    petres.model.csa65 = pi->csa65;
+     petmem_set_conf_info(pi);
+ 
+     if (pi->pet2k) {    /* set resource only when necessary */
+@@ -423,6 +446,7 @@
+             && (pet_table[i].info.eoiblank == pi->eoiblank)
+             && (pet_table[i].info.screenmirrors2001 == pi->screenmirrors2001)
+             && (pet_table[i].info.superpet == pi->superpet)
++            && (pet_table[i].info.csa65 == pi->csa65)
+             && (pet_table[i].info.kbd_type == pi->kbd_type)) {
+             return i;
+         }
+--- a/src/pet/petmodel.h	2025-12-24 18:51:33.000000000 +0000
++++ b/src/pet/petmodel.h	2026-12-22 18:26:22.544745428 +0000
+@@ -41,8 +41,9 @@
+ #define PETMODEL_8096 9
+ #define PETMODEL_8296 10
+ #define PETMODEL_SUPERPET 11
++#define PETMODEL_CSA65 12
+ 
+-#define PETMODEL_NUM 12
++#define PETMODEL_NUM 13
+ #define PETMODEL_UNKNOWN 99
+ 
+ int petmodel_get(void);
+--- a/src/pet/pets.h	2025-12-24 18:51:33.000000000 +0000
++++ b/src/pet/pets.h	2026-12-22 18:26:22.336729418 +0000
+@@ -94,6 +94,7 @@
+     int screenmirrors2001;      /* 1 = 4x1K screen mirrors all over $8*** */
+     int palette2001;            /* 1 = Use 2001-blueish.vpl */
+     int superpet;               /* 1 = enable SuperPET I/O */
++    int csa65;                  /* 1 = CS/A65 74LS610 mapper */
+ 
+     /* ROM image resources */
+     char  *chargenName;         /* Character ROM */

@@ -1,6 +1,305 @@
 --- a/src/arch/gtk3/petui.c	2025-12-24 18:51:33.000000000 +0000
-+++ b/src/arch/gtk3/petui.c	2026-12-22 18:26:25.508972796 +0000
-@@ -61,6 +61,7 @@
++++ b/src/arch/gtk3/petui.c	2026-12-23 17:51:19.723791343 +0000
+@@ -28,21 +28,298 @@
+ 
+ #include "vice.h"
+ 
++#include <gtk/gtk.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ #include "crtc.h"
+ #include "crtcontrolwidget.h"
+ #include "machine.h"
+ #include "machinemodelwidget.h"
+ #include "petkeyboardtypewidget.h"
++#include "petmem.h"
+ #include "petmodel.h"
++#include "pets.h"
+ #include "sampler.h"
+ #include "ui.h"
+ #include "uimachinewindow.h"
+ #include "settings_model.h"
++#include "vsync.h"
+ 
+ #include "petui.h"
+ 
++/* GeckOS V2 CS/A65 kernel on geckoscsa.d80. System RAM stays in MMU block 0. */
++#define GECKOS_ACT_TASK    0x0008
++#define GECKOS_ACT_THREAD  0x0009
++#define GECKOS_TASK_TAB    0x0310
++#define GECKOS_TASK_TAB2   0x03e2
++#define GECKOS_THREAD_TAB  0x04b4
++#define GECKOS_ACT_ENV     0x0534
++#define GECKOS_ENV_TAB     0x0535
++#define GECKOS_TT_SLEN     14
++#define GECKOS_TH_SLEN     8
++#define GECKOS_TE_SLEN     14
++#define GECKOS_MAX_TASKS   15
++#define GECKOS_MAX_THREADS 16
++#define GECKOS_MAX_ENVS    15
++
++static GtkWidget *csa_window;
++static GtkWidget *csa_label;
++static guint csa_refresh_id;
++
++static uint8_t geckos_byte(uint16_t addr)
++{
++    return petmem_csa65_phys_read(addr);
++}
++
++static const char *task_status_name(uint8_t status)
++{
++    switch (status) {
++        case 0: return "free";
++        case 1: return "run";
++        case 2: return "dead";
++        case 3: return "suspend";
++        case 4: return "suspend-ack";
++        case 5: return "pause";
++        default: return "?";
++    }
++}
++
++static const char *thread_state_name(uint8_t state)
++{
++    switch (state) {
++        case 0: return "free";
++        case 1: return "allocated";
++        case 2: return "irq-break";
++        case 3: return "break";
++        case 4: return "ready";
++        case 5: return "interrupted";
++        case 6: return "wait-receive";
++        case 7: return "wait-send";
++        case 8: return "wait-sender";
++        case 9: return "wait-semaphore";
++        case 10: return "wait-signal";
++        case 11: return "running";
++        default: return "?";
++    }
++}
++
++static const char *thread_queue_name(uint8_t state)
++{
++    if (state == 4 || state == 5 || state == 11) {
++        return "ready";
++    }
++    if (state >= 6 && state <= 10) {
++        return "wait";
++    }
++    return "-";
++}
++
++static void geckos_task_name(int task, char *out, size_t out_len)
++{
++    uint8_t raw[10];
++    int i;
++    int n = 0;
++    uint16_t base = (uint16_t)(GECKOS_TASK_TAB2 + task * GECKOS_TT_SLEN + 4);
++
++    for (i = 0; i < 10; i++) {
++        raw[i] = geckos_byte((uint16_t)(base + i));
++    }
++    for (i = 9; i >= 0 && n + 1 < (int)out_len; i--) {
++        uint8_t c = raw[i];
++        if (c == 0) {
++            if (n > 0 && out[n - 1] != ' ') {
++                out[n++] = ' ';
++            }
++            continue;
++        }
++        out[n++] = (c >= 32 && c < 127) ? (char)c : '.';
++    }
++    while (n > 0 && out[n - 1] == ' ') {
++        n--;
++    }
++    out[n] = 0;
++}
++
++static void append_mmu_line(GString *text, const char *label, const uint8_t *map)
++{
++    int i;
++
++    g_string_append_printf(text, "%s", label);
++    for (i = 0; i < 16; i++) {
++        g_string_append_printf(text, " %02x", map[i]);
++    }
++    g_string_append_c(text, '\n');
++}
++
++static gboolean csa_refresh(gpointer data)
++{
++    GString *text;
++    uint8_t map[16];
++    int i;
++    int mapper_on;
++    uint8_t act_task;
++    uint8_t act_thread;
++    uint8_t act_env;
++
++    (void)data;
++    if (csa_label == NULL) {
++        return G_SOURCE_CONTINUE;
++    }
++
++    text = g_string_new(NULL);
++    mapper_on = petmem_csa65_mmu_enabled();
++    g_string_append_printf(text, "CS/A65  mapper %s  system port $%02x  %s\n",
++                           mapper_on ? "on" : "off",
++                           petmem_csa65_sysport(),
++                           vsync_get_warp_mode() ? "warp on" : "warp off");
++    g_string_append(text, "CPU page to MMU block. $E800-$EFFF stays I/O.\n");
++    for (i = 0; i < 16; i++) {
++        map[i] = petmem_csa65_mmu_page((unsigned)i);
++    }
++    append_mmu_line(text, "MMU now ", map);
++    g_string_append(text, "pages   ");
++    for (i = 0; i < 16; i++) {
++        g_string_append_printf(text, " %2d", i);
++    }
++    g_string_append(text, "\n\n");
++
++    if (!mapper_on) {
++        g_string_append(text, "GeckOS turns the mapper on during boot.\n");
++        g_string_append(text, "Task and thread tables appear after that.\n");
++        gtk_label_set_text(GTK_LABEL(csa_label), text->str);
++        g_string_free(text, TRUE);
++        return G_SOURCE_CONTINUE;
++    }
++
++    act_task = geckos_byte(GECKOS_ACT_TASK);
++    act_thread = geckos_byte(GECKOS_ACT_THREAD);
++    act_env = geckos_byte(GECKOS_ACT_ENV);
++    g_string_append_printf(text,
++                           "Current task %u  thread %u  environment %u\n",
++                           act_task / GECKOS_TT_SLEN,
++                           act_thread / GECKOS_TH_SLEN,
++                           act_env / GECKOS_TE_SLEN);
++    g_string_append(text, "GeckOS has no separate ready or wait queue.\n");
++    g_string_append(text, "The scheduler scans the thread table.\n\n");
++
++    g_string_append(text, "Tasks\n");
++    g_string_append(text, " #  status       thr env parent name\n");
++    for (i = 0; i < GECKOS_MAX_TASKS; i++) {
++        uint16_t base = (uint16_t)(GECKOS_TASK_TAB + i * GECKOS_TT_SLEN);
++        uint8_t status = geckos_byte((uint16_t)(base + 13));
++        char name[16];
++
++        if (status == 0) {
++            continue;
++        }
++        geckos_task_name(i, name, sizeof(name));
++        g_string_append_printf(text, "%2d  %-12s %3u %3u %6u %s\n",
++                               i,
++                               task_status_name(status),
++                               geckos_byte((uint16_t)(base + 10)),
++                               geckos_byte((uint16_t)(base + 9)) / GECKOS_TE_SLEN,
++                               geckos_byte((uint16_t)(base + 4)) / GECKOS_TT_SLEN,
++                               name);
++    }
++
++    g_string_append(text, "\nThreads\n");
++    g_string_append(text, " #  state           queue  task  sp\n");
++    for (i = 0; i < GECKOS_MAX_THREADS; i++) {
++        uint16_t base = (uint16_t)(GECKOS_THREAD_TAB + i * GECKOS_TH_SLEN);
++        uint8_t state = geckos_byte(base);
++
++        if (state == 0) {
++            continue;
++        }
++        g_string_append_printf(text, "%2d  %-15s %-5s  %4u  %02x\n",
++                               i,
++                               thread_state_name(state),
++                               thread_queue_name(state),
++                               geckos_byte((uint16_t)(base + 1)) / GECKOS_TT_SLEN,
++                               geckos_byte((uint16_t)(base + 2)));
++    }
++
++    g_string_append(text, "\nEnvironment maps, pages 0-11 saved, 12-15 shared\n");
++    for (i = 0; i < GECKOS_MAX_ENVS; i++) {
++        uint16_t base = (uint16_t)(GECKOS_ENV_TAB + i * GECKOS_TE_SLEN);
++        uint8_t ntasks = geckos_byte(base);
++        int page;
++
++        if (ntasks == 0) {
++            continue;
++        }
++        g_string_append_printf(text, "env %2d tasks %u ", i, ntasks);
++        for (page = 0; page < 12; page++) {
++            g_string_append_printf(text, " %02x", geckos_byte((uint16_t)(base + 1 + page)));
++        }
++        g_string_append_c(text, '\n');
++    }
++
++    gtk_label_set_text(GTK_LABEL(csa_label), text->str);
++    g_string_free(text, TRUE);
++    return G_SOURCE_CONTINUE;
++}
++
++static gboolean csa_window_delete(GtkWidget *widget, GdkEvent *event, gpointer data)
++{
++    (void)event;
++    (void)data;
++    gtk_widget_hide(widget);
++    return TRUE;
++}
++
++static void csa_inspector_open(void)
++{
++    GtkWidget *scroll;
++    GtkCssProvider *css;
++
++    if (!petres.model.csa65 || csa_window != NULL) {
++        return;
++    }
++
++    csa_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
++    gtk_window_set_title(GTK_WINDOW(csa_window), "CS/A65 mapper and GeckOS tasks");
++    gtk_window_set_default_size(GTK_WINDOW(csa_window), 620, 640);
++    gtk_window_move(GTK_WINDOW(csa_window), 980, 40);
++    g_signal_connect(csa_window, "delete-event", G_CALLBACK(csa_window_delete), NULL);
++
++    scroll = gtk_scrolled_window_new(NULL, NULL);
++    gtk_container_add(GTK_CONTAINER(csa_window), scroll);
++
++    csa_label = gtk_label_new("");
++    gtk_label_set_xalign(GTK_LABEL(csa_label), 0.0f);
++    gtk_label_set_yalign(GTK_LABEL(csa_label), 0.0f);
++    gtk_widget_set_margin_start(csa_label, 8);
++    gtk_widget_set_margin_end(csa_label, 8);
++    gtk_widget_set_margin_top(csa_label, 8);
++    gtk_widget_set_margin_bottom(csa_label, 8);
++    css = gtk_css_provider_new();
++    gtk_css_provider_load_from_data(css, "label { font-family: monospace; font-size: 10pt; }", -1, NULL);
++    gtk_style_context_add_provider(gtk_widget_get_style_context(csa_label),
++                                   GTK_STYLE_PROVIDER(css),
++                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++    g_object_unref(css);
++    gtk_container_add(GTK_CONTAINER(scroll), csa_label);
++
++    gtk_widget_show_all(csa_window);
++    csa_refresh(NULL);
++    csa_refresh_id = g_timeout_add(250, csa_refresh, NULL);
++}
++
++static void csa_inspector_close(void)
++{
++    if (csa_refresh_id != 0) {
++        g_source_remove(csa_refresh_id);
++        csa_refresh_id = 0;
++    }
++    if (csa_window != NULL) {
++        gtk_widget_destroy(csa_window);
++        csa_window = NULL;
++        csa_label = NULL;
++    }
++}
++
+ 
+ /** \brief  List of PET models
+  *
+@@ -61,6 +338,7 @@
      "PET 8096",
      "PET 8296",
      "SuperPET",
@@ -8,6 +307,21 @@
      NULL
  };
  
+@@ -114,6 +392,7 @@
+     pet_keyboard_type_widget_set_keyboard_list_get(machine_get_keyboard_info_list);
+ 
+     settings_model_widget_set_model_func(petmodel_get);
++    csa_inspector_open();
+     return 0;
+ }
+ 
+@@ -122,5 +401,5 @@
+  */
+ void petui_shutdown(void)
+ {
+-    /* NOP */
++    csa_inspector_close();
+ }
 --- a/src/arch/sdl/menu_pethw.c	2025-12-24 18:51:33.000000000 +0000
 +++ b/src/arch/sdl/menu_pethw.c	2026-12-22 18:26:26.009011023 +0000
 @@ -329,6 +329,11 @@
@@ -23,8 +337,22 @@
  };
  
 --- a/src/pet/pet.c	2025-12-24 18:51:33.000000000 +0000
-+++ b/src/pet/pet.c	2026-12-22 18:46:06.617437284 +0000
-@@ -972,6 +972,8 @@
++++ b/src/pet/pet.c	2026-12-23 18:04:04.061916279 +0000
+@@ -710,6 +710,13 @@
+     vsync_set_machine_parameter(machine_timing.rfsh_per_sec,
+                                 machine_timing.cycles_per_sec);
+ 
++    /* CS/A65 keeps the PET devices and mapper, and runs faster than 1 MHz.
++       300% keeps ordinary typing usable. +warp keeps real-time speed.
++       -warp selects unlimited warp, which is faster and repeats keys. */
++    if (petres.model.csa65 && !vsync_get_warp_mode() && !vsync_warp_cmdline_is_off()) {
++        resources_set_int("Speed", 300);
++    }
++
+     /* Initialize the sidcart first */
+     sidcart_sound_chip_init();
+ 
+@@ -972,6 +979,8 @@
  */
      int hwflag = (cols == 80) ? CRTC_HW_DOUBLE_CHARS : 0;
      int vrevmask;
@@ -33,7 +361,7 @@
      /* Note: see bug #1954.
       * The real cause for the timing difference is unknown so far.
       * If found, the condition below will probably change. */
-@@ -985,8 +987,24 @@
+@@ -985,8 +994,24 @@
       * Vertical nr of pixels: max(25*10, 256), for 25 text lines of 10 px,
       * or 256 for the HRE.
       */
@@ -71,7 +399,7 @@
        NULL, NULL, "KernalName", NULL,
        "<Name>", "Specify name of Kernal ROM image" },
 --- a/src/pet/petmem.c	2025-12-24 18:51:33.000000000 +0000
-+++ b/src/pet/petmem.c	2026-12-22 18:45:01.612127849 +0000
++++ b/src/pet/petmem.c	2026-12-23 17:43:03.347266444 +0000
 @@ -118,6 +118,24 @@
  static uint8_t **_mem_read_base_tab_ptr;
  static int *mem_read_limit_tab_ptr;
@@ -97,7 +425,7 @@
  /* 8x96 mapping register */
  uint8_t petmem_map_reg = 0;
  #define FFF0_ENABLED                0x80
-@@ -377,8 +395,194 @@
+@@ -377,8 +395,215 @@
      return last_access;
  }
  
@@ -200,6 +528,27 @@
 +    return petres.model.csa65 && csa_mmu_on;
 +}
 +
++uint8_t petmem_csa65_mmu_page(unsigned page)
++{
++    if (!petres.model.csa65 || page > 15) {
++        return 0;
++    }
++    return csa_mmu_on ? csa_mmu[page] : (uint8_t)page;
++}
++
++uint8_t petmem_csa65_sysport(void)
++{
++    return petres.model.csa65 ? csa_sysport : 0;
++}
++
++uint8_t petmem_csa65_phys_read(uint32_t phys)
++{
++    if (!petres.model.csa65) {
++        return 0xff;
++    }
++    return csa_phys_read(phys & 0xfffff);
++}
++
 +uint8_t *petmem_csa65_screen(void)
 +{
 +    /* $e888 bits 0/1 select the 16K CRTC window inside the 64K video RAM. */
@@ -292,7 +641,7 @@
      switch (addr & 0xff00) {
          case 0xe900:
              return petio_e900_read(addr);
-@@ -647,6 +851,7 @@
+@@ -647,6 +872,7 @@
  
      petmem_map_reg = 0;
      petmem_ramON = 0;
@@ -300,7 +649,7 @@
  #if DEBUG_DONGLE
      printf("reset 6702\n");
  #endif
-@@ -907,8 +1112,23 @@
+@@ -907,8 +1133,23 @@
      }
  
      if ((addr & 0x80) && petres.model.crtc) {
@@ -326,7 +675,7 @@
      }
  }
  
-@@ -922,6 +1142,10 @@
+@@ -922,6 +1163,10 @@
  {
      uint8_t v1, v2, v3, v4;
  
@@ -337,7 +686,7 @@
      switch (addr & 0xf0) {
          case 0x10:              /* PIA1 */
              last_access = pia1_read(addr);
-@@ -963,6 +1187,23 @@
+@@ -963,6 +1208,23 @@
      return last_access;
  }
  
@@ -361,7 +710,7 @@
  static void store_void(uint16_t addr, uint8_t value)
  {
      last_access = value;
-@@ -1014,6 +1255,20 @@
+@@ -1014,6 +1276,20 @@
  {
      last_access = value;
  
@@ -382,7 +731,7 @@
      switch (addr & 0xff00) {
          case 0xe900:
              petio_e900_store(addr, value);
-@@ -1729,6 +1984,10 @@
+@@ -1729,6 +2005,10 @@
      }
  
  
@@ -393,7 +742,7 @@
      if (petres.model.superpet) {
          /*
           * Initialize SuperPET 6809 memory view.
-@@ -1774,6 +2033,9 @@
+@@ -1774,6 +2054,9 @@
      }
  
      superpet_mem_powerup();
@@ -404,12 +753,15 @@
  
  /* ------------------------------------------------------------------------- */
 --- a/src/pet/petmem.h	2025-12-24 18:51:33.000000000 +0000
-+++ b/src/pet/petmem.h	2026-12-22 18:35:32.165233243 +0000
-@@ -58,6 +58,10 @@
++++ b/src/pet/petmem.h	2026-12-23 17:43:02.583262180 +0000
+@@ -58,6 +58,13 @@
  void petmem_reset(void);
  int petmem_superpet_diag(void);
  void petmem_set_vidmem(void);
 +int petmem_csa65_mmu_enabled(void);
++uint8_t petmem_csa65_mmu_page(unsigned page);
++uint8_t petmem_csa65_sysport(void);
++uint8_t petmem_csa65_phys_read(uint32_t phys);
 +uint8_t *petmem_csa65_screen(void);
 +int petmem_csa65_columns(void);
 +uint8_t *petmem_csa65_chargen(void);
@@ -493,3 +845,26 @@
  
      /* ROM image resources */
      char  *chargenName;         /* Character ROM */
+--- a/src/vsync.c	2025-12-24 18:51:33.000000000 +0000
++++ b/src/vsync.c	2026-12-23 17:43:03.935269727 +0000
+@@ -193,6 +193,11 @@
+     return warp_enabled;
+ }
+ 
++int vsync_warp_cmdline_is_off(void)
++{
++    return initial_warp_mode_cmdline == 0;
++}
++
+ static int set_initial_warp_mode_resource(int val, void *param)
+ {
+     initial_warp_mode_resource = val ? 1 : 0;
+--- a/src/vsync.h	2025-12-24 18:51:33.000000000 +0000
++++ b/src/vsync.h	2026-12-23 17:43:03.627268007 +0000
+@@ -55,5 +55,6 @@
+ void vsync_on_vsync_do(vsync_callback_func_t callback_func, void *callback_param);
+ void vsync_set_warp_mode(int val);
+ int vsync_get_warp_mode(void);
++int vsync_warp_cmdline_is_off(void);
+ 
+ #endif
